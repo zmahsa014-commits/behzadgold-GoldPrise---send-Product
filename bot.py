@@ -106,64 +106,128 @@ async def send_to_bale(chat_id, text, photo_url=None, reply_markup=None, title="
     data = {"chat_id": chat_id}
     if photo_url:
         data["photo"] = photo_url
-        data["caption"] = text
+        data["caption"] = text[:1024]
         url = f"{base_url}/sendPhoto"
     else:
-        data["text"] = text
+        data["text"] = text[:4096]
         url = f"{base_url}/sendMessage"
-    if reply_markup: 
+    if reply_markup:
         data["reply_markup"] = reply_markup
 
-    while True:
+    for attempt in range(4):  # حداکثر ۴ تلاش
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=data, timeout=20) as resp:
                     if resp.status == 200:
                         print(f"✅ {title} به بله ارسال شد.")
                         return True
-                    else:
-                        print(f"❌ خطا در ارسال {title} به بله ({resp.status}) - تلاش مجدد...")
+                    err = await resp.text()
+                    print(f"❌ خطا در ارسال {title} به بله ({resp.status}): {err[:200]}")
         except Exception as e:
-            print(f"❌ خطای شبکه در ارسال {title} به بله ({e}) - تلاش مجدد...")
-        
+            print(f"❌ خطای شبکه در ارسال {title} به بله ({e})")
         await asyncio.sleep(5)
 
-# ===== ارسال به تلگرام =====
+    print(f"❌ {title}: پس از ۴ تلاش به بله ارسال نشد.")
+    return False
+
+# ===== ارسال متن/عکس (URL) به تلگرام =====
 async def send_to_telegram(chat_id, text, photo_url=None, reply_markup=None, title=""):
     if not TELEGRAM_TOKEN or not chat_id:
         print("⚠️ [TELEGRAM] توکن یا Chat ID تنظیم نشده است.")
         return False
-    
+
     base_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-    
+
     if photo_url:
         url = f"{base_url}/sendPhoto"
-        data = {"chat_id": chat_id, "photo": photo_url, "caption": text, "parse_mode": "Markdown"}
+        data = {"chat_id": chat_id, "photo": photo_url, "caption": text[:1024], "parse_mode": "Markdown"}
     else:
         url = f"{base_url}/sendMessage"
-        data = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
-    
+        data = {"chat_id": chat_id, "text": text[:4096], "parse_mode": "Markdown"}
+
     if reply_markup:
         data["reply_markup"] = reply_markup
 
-    while True:
+    for attempt in range(4):
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=data, timeout=20) as resp:
                     if resp.status == 200:
                         print(f"✅ {title} به تلگرام ارسال شد.")
                         return True
-                    else:
-                        err = await resp.text()
-                        if "can't parse entities" in err and "parse_mode" in data:
-                            del data["parse_mode"]
-                            print(f"⚠️ خطای فرمت بندی تلگرام. تلاش بدون فرمت...")
-                            continue
-                        print(f"❌ خطا در ارسال {title} به تلگرام ({resp.status}) - تلاش مجدد...")
+                    err = await resp.text()
+                    print(f"❌ خطا در ارسال {title} به تلگرام ({resp.status}): {err[:300]}")
+                    if ("parse" in err.lower() or "entity" in err.lower()) and "parse_mode" in data:
+                        del data["parse_mode"]
+                        print("⚠️ تلاش مجدد بدون parse_mode...")
+                        continue
         except Exception as e:
-            print(f"❌ خطای شبکه در ارسال {title} به تلگرام ({e}) - تلاش مجدد...")
-        
+            print(f"❌ خطای شبکه در ارسال {title} به تلگرام ({e})")
         await asyncio.sleep(5)
+
+    print(f"❌ {title}: پس از ۴ تلاش به تلگرام ارسال نشد.")
+    return False
+
+# ===== دانلود عکس و ارسال به صورت فایل (multipart) به تلگرام =====
+async def send_photo_to_telegram(chat_id, text, photo_url, title=""):
+    """عکس را دانلود و به صورت فایل به تلگرام می‌فرستد (حل مشکل 400)"""
+    if not TELEGRAM_TOKEN or not chat_id:
+        return False
+
+    base_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+
+    # === 1. دانلود عکس ===
+    image_bytes = None
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(photo_url, headers=HEADERS, timeout=30) as img_resp:
+                if img_resp.status == 200:
+                    image_bytes = await img_resp.read()
+                    print(f"📥 عکس {title} دانلود شد ({len(image_bytes)} بایت)")
+                else:
+                    print(f"❌ دانلود عکس ناموفق ({img_resp.status}) برای {title}")
+    except Exception as e:
+        print(f"❌ خطای دانلود عکس {title}: {e}")
+
+    # اگر دانلود نشد → fallback: فقط متن بفرست
+    if not image_bytes:
+        return await send_to_telegram(chat_id, text, photo_url=None, title=f"{title} (بدون عکس)")
+
+    # === 2. ارسال به صورت multipart ===
+    for attempt in range(3):
+        form = aiohttp.FormData()
+        form.add_field('chat_id', str(chat_id))
+        form.add_field('caption', text[:1024])
+        form.add_field('parse_mode', 'Markdown')
+        form.add_field('photo', image_bytes, filename='photo.jpg', content_type='image/jpeg')
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(f"{base_url}/sendPhoto", data=form, timeout=60) as resp:
+                    if resp.status == 200:
+                        print(f"✅ {title} (عکس فایل) به تلگرام ارسال شد.")
+                        return True
+                    err = await resp.text()
+                    print(f"❌ تلگرام ({resp.status}) برای {title}: {err[:300]}")
+                    if "parse" in err.lower() or "entity" in err.lower():
+                        # تلاش بدون Markdown
+                        form2 = aiohttp.FormData()
+                        form2.add_field('chat_id', str(chat_id))
+                        form2.add_field('caption', text[:1024])
+                        form2.add_field('photo', image_bytes, filename='photo.jpg', content_type='image/jpeg')
+                        async with aiohttp.ClientSession() as s2:
+                            async with s2.post(f"{base_url}/sendPhoto", data=form2, timeout=60) as r2:
+                                if r2.status == 200:
+                                    print(f"✅ {title} (بدون فرمت) به تلگرام ارسال شد.")
+                                    return True
+                                err2 = await r2.text()
+                                print(f"❌ تلگرام بدون فرمت ({r2.status}): {err2[:300]}")
+        except Exception as e:
+            print(f"❌ خطای شبکه تلگرام (multipart): {e}")
+        await asyncio.sleep(3)
+
+    print(f"❌ {title}: عکس پس از ۳ تلاش به تلگرام ارسال نشد.")
+    return False
 
 # ===== قیمت طلا =====
 async def get_gold_price_text():
@@ -194,10 +258,10 @@ async def send_gold_price():
         return
 
     text = await get_gold_price_text()
-    
+
     bale_btns = [[{"text": "🤖 دریافت قیمت لحظه‌ای از ربات", "url": f"https://ble.ir/{BALE_BOT_USERNAME}"}]] if BALE_BOT_USERNAME else None
     bale_markup = {"inline_keyboard": bale_btns} if bale_btns else None
-    
+
     tg_btns = [[{"text": "🤖 دریافت قیمت لحظه‌ای از ربات", "url": f"https://t.me/{TELEGRAM_BOT_USERNAME}"}]] if TELEGRAM_BOT_USERNAME else None
     tg_markup = {"inline_keyboard": tg_btns} if tg_btns else None
 
@@ -212,9 +276,13 @@ async def fetch_products(params):
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, params=final_params, headers=HEADERS, timeout=15) as resp:
-                if resp.status == 200: return await resp.json()
-    except:
-        pass
+                if resp.status == 200:
+                    data = await resp.json()
+                    return data
+                else:
+                    print(f"⚠️ fetch_products status={resp.status} params={params}")
+    except Exception as e:
+        print(f"❌ خطای fetch_products: {e}")
     return []
 
 async def fetch_variations(product_id):
@@ -223,7 +291,8 @@ async def fetch_variations(product_id):
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, params=params, headers=HEADERS, timeout=15) as resp:
-                if resp.status == 200: return await resp.json()
+                if resp.status == 200:
+                    return await resp.json()
     except:
         pass
     return []
@@ -233,10 +302,10 @@ async def format_and_send_product(p):
     price = p.get("price", "0")
     permalink = p.get("permalink", "")
     p_type = p.get("type", "simple")
-    
+
     all_features = []
     weight_str = ""
-    
+
     if p_type == "variable":
         variations = await fetch_variations(p["id"])
         weights = set()
@@ -251,10 +320,10 @@ async def format_and_send_product(p):
         for attr in p.get("attributes", []):
             attr_name = attr.get("name", "")
             options = attr.get("options", [])
-            
+
             if attr_name in ["عیار", "اجرت"]:
                 continue
-                
+
             if options and attr_name not in ("وزن",):
                 all_features.append(f"🔹 {attr_name}: {options[0]}")
             elif options and attr_name == "وزن":
@@ -275,16 +344,16 @@ async def format_and_send_product(p):
         pass
 
     text = f"✨ *{name}* ✨\n\n"
-        
+
     if weight_str:
         text += f"*{weight_str}*\n\n"
     text += "✅ فروش با فاکتور رسمی\n✅ امکان خرید در 4 قسط با اسنپ‌پی\n✅ تخفیف 12 درصدی برای خرید نقدی\n\n"
     if all_features:
         text += "📋 *مشخصات:*\n" + "\n".join(all_features) + "\n\n"
-    
+
     if short_desc_clean:
         text += f"*{short_desc_clean}*\n\n"
-        
+
     text += f"💰 قیمت: {price} تومان\n📈 (این قیمت با طلای {gold_price} تومان محاسبه شده است)\n\n"
     text += (
         f"🏢 *آدرس فروشگاه:*\n"
@@ -297,9 +366,20 @@ async def format_and_send_product(p):
     photo_url = images[0]["src"] if images else None
 
     title = f"محصول {name}"
+    print(f"📏 طول متن محصول «{name}»: {len(text)} کاراکتر | عکس: {'دارد' if photo_url else 'ندارد'}")
+
+    # === ارسال به بله ===
     await send_to_bale(BALE_CHANNEL, text, photo_url=photo_url, title=title)
-    await send_to_telegram(TELEGRAM_CHAT_ID, text, photo_url=photo_url, title=title)
-    
+
+    # === ارسال به تلگرام (دانلود عکس و ارسال فایل) ===
+    if photo_url:
+        ok = await send_photo_to_telegram(TELEGRAM_CHAT_ID, text, photo_url, title=title)
+        if not ok:
+            # fallback نهایی: فقط متن
+            await send_to_telegram(TELEGRAM_CHAT_ID, text, photo_url=None, title=f"{title} (متن تنها)")
+    else:
+        await send_to_telegram(TELEGRAM_CHAT_ID, text, title=title)
+
     return True
 
 async def check_and_send_products():
@@ -310,18 +390,19 @@ async def check_and_send_products():
 
     print("⏳ [JOB] مکث ۳۰ ثانیه‌ای برای جلوگیری از تداخل...")
     await asyncio.sleep(30)
-    
+
     history = get_sent_history()
     out_of_stock = get_out_of_stock()
 
-    # ===== اصلاح اصلی: جستجوی صفحه به صفحه برای پیدا کردن محصول ارسال‌نشده =====
+    # ===== جستجوی صفحه به صفحه برای پیدا کردن محصول ارسال‌نشده =====
     unsent = None
     page = 1
-    while True:
+    while page <= 50:
         batch = await fetch_products({"per_page": 100, "page": page, "orderby": "id", "order": "desc", "status": "publish"})
         if not batch:
-            break # به آخر آرشیو رسیدیم
-            
+            print(f"⚠️ صفحه {page} خالی برگشت. توقف جستجو.")
+            break
+
         for p in batch:
             if p.get("status") != "publish":
                 continue
@@ -330,26 +411,27 @@ async def check_and_send_products():
                 continue
             if p["id"] in history:
                 continue
-            
+
             unsent = p
-            break 
-        
+            break
+
         if unsent:
             break
         page += 1
-        if page > 50:
-            break
 
     save_out_of_stock(out_of_stock)
 
     if not unsent:
+        print("ℹ️ [JOB] محصول ارسال‌نشده‌ای پیدا نشد.")
         return
 
+    print(f"📦 [JOB] محصول انتخاب‌شده: {unsent.get('name')} (ID: {unsent['id']})")
     success = await format_and_send_product(unsent)
-    
+
     if success:
         history.add(unsent["id"])
         save_sent_history(history)
+        print(f"✅ [JOB] محصول {unsent['id']} به history اضافه شد.")
 
 async def check_out_of_stock():
     out_of_stock = get_out_of_stock()
@@ -386,9 +468,9 @@ async def bale_polling():
                                     msg = upd["message"]
                                     chat_id = msg["chat"]["id"]
                                     user = msg.get("from", {})
-                                    
+
                                     log_user_stats(chat_id, user.get("username"), user.get("first_name"))
-                                    
+
                                     if msg.get("text") == "/start":
                                         keyboard = {"inline_keyboard": [[{"text": "💰 قیمت لحظه‌ای طلا", "callback_data": "get_live_gold"}]]}
                                         await send_to_bale(chat_id, "سلام! برای دریافت قیمت لحظه‌ای طلا روی دکمه زیر بزنید:", reply_markup=keyboard, title="پیام استارت")
@@ -396,9 +478,9 @@ async def bale_polling():
                                     cb = upd["callback_query"]
                                     chat_id = cb["message"]["chat"]["id"]
                                     user = cb.get("from", {})
-                                    
+
                                     log_user_stats(chat_id, user.get("username"), user.get("first_name"))
-                                    
+
                                     async with session.post(f"{base_url}/answerCallbackQuery", json={"callback_query_id": cb["id"]}) as ans: pass
                                     if cb["data"] == "get_live_gold":
                                         text = await get_gold_price_text()
@@ -412,7 +494,7 @@ async def bale_polling():
 async def telegram_polling():
     offset = 0
     base_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-    
+
     while True:
         try:
             async with aiohttp.ClientSession() as session:
@@ -426,24 +508,24 @@ async def telegram_polling():
                                     msg = upd["message"]
                                     chat_id = msg["chat"]["id"]
                                     user = msg.get("from", {})
-                                    
+
                                     log_user_stats(chat_id, user.get("username"), user.get("first_name"))
-                                    
+
                                     if msg.get("text", "").startswith("/start"):
                                         keyboard = {"inline_keyboard": [[{"text": "💰 قیمت لحظه‌ای طلا", "callback_data": "get_live_gold_telegram"}]]}
                                         await send_to_telegram(chat_id, "سلام! برای دریافت قیمت لحظه‌ای طلا روی دکمه زیر بزنید:", title="پیام استارت")
                                         data_msg = {"chat_id": chat_id, "text": "لطفا یکی از گزینه‌های زیر را انتخاب کنید:", "reply_markup": keyboard}
                                         async with session.post(f"{base_url}/sendMessage", json=data_msg) as r: pass
-                                        
+
                                 elif "callback_query" in upd:
                                     cb = upd["callback_query"]
                                     chat_id = cb["message"]["chat"]["id"]
                                     user = cb.get("from", {})
-                                    
+
                                     log_user_stats(chat_id, user.get("username"), user.get("first_name"))
-                                    
+
                                     async with session.post(f"{base_url}/answerCallbackQuery", json={"callback_query_id": cb["id"]}) as ans: pass
-                                    
+
                                     if cb["data"] == "get_live_gold_telegram":
                                         text = await get_gold_price_text()
                                         keyboard = {"inline_keyboard": [[{"text": "🔄 به‌روزرسانی قیمت", "callback_data": "get_live_gold_telegram"}]]}
@@ -461,11 +543,11 @@ async def main():
 
     tehran_tz = pytz.timezone('Asia/Tehran')
     scheduler = AsyncIOScheduler(timezone=tehran_tz)
-    
+
     scheduler.add_job(send_gold_price, 'cron', hour='0,9-23/2', minute='0')
     scheduler.add_job(check_and_send_products, 'cron', hour='0,9-23/2', minute='0')
-    scheduler.add_job(check_out_of_stock, 'interval', hours=168) 
-    
+    scheduler.add_job(check_out_of_stock, 'interval', hours=6)  # ← کاهش از 168 به 6
+
     scheduler.start()
 
     asyncio.create_task(bale_polling())
