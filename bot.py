@@ -22,11 +22,9 @@ BALE_TOKEN = os.environ.get("BALE_TOKEN")
 BALE_CHANNEL = os.environ.get("BALE_CHANNEL")
 PRICE_JSON_URL = os.environ.get("PRICE_JSON_URL")
 
-# ===== تنظیمات تلگرام =====
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-# ===== نام کاربری ربات‌ها =====
 BALE_BOT_USERNAME = os.environ.get("BALE_BOT_USERNAME", "")
 TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "")
 
@@ -34,11 +32,14 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 }
 
-# ===== اتصال به Supabase =====
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
+
+# ===== قفل‌های اجرای همزمان (فقط برای همان تابع) =====
+_product_job_lock = asyncio.Lock()
+_price_job_lock = asyncio.Lock()
 
 # ===== وب‌سرور =====
 app = Flask(__name__)
@@ -71,16 +72,22 @@ def get_sent_history():
         if response.data and response.data[0].get("sent_history"):
             return set(json.loads(str(response.data[0]["sent_history"])))
         return set()
-    except:
+    except Exception as e:
+        print(f"⚠️ [DB] خطا در خواندن history: {e}")
         return set()
 
 def save_sent_history(history_set):
-    if not supabase: return
+    if not supabase:
+        print("⚠️ [DB] Supabase تنظیم نشده — history ذخیره نمی‌شود!")
+        return False
     try:
         history_str = json.dumps(list(history_set))
         supabase.table("last_orders").update({"sent_history": history_str}).eq("site_name", "behzadgold_bot_sent_history").execute()
-    except:
-        pass
+        print(f"💾 [DB] history ذخیره شد ({len(history_set)} مورد)")
+        return True
+    except Exception as e:
+        print(f"❌ [DB] خطا در ذخیره history: {e}")
+        return False
 
 def get_out_of_stock():
     if not supabase: return set()
@@ -89,7 +96,8 @@ def get_out_of_stock():
         if response.data and response.data[0].get("sent_history"):
             return set(json.loads(str(response.data[0]["sent_history"])))
         return set()
-    except:
+    except Exception as e:
+        print(f"⚠️ [DB] خطا در خواندن out_of_stock: {e}")
         return set()
 
 def save_out_of_stock(out_set):
@@ -97,8 +105,8 @@ def save_out_of_stock(out_set):
     try:
         history_str = json.dumps(list(out_set))
         supabase.table("last_orders").update({"sent_history": history_str}).eq("site_name", "behzadgold_bot_out_of_stock").execute()
-    except:
-        pass
+    except Exception as e:
+        print(f"❌ [DB] خطا در ذخیره out_of_stock: {e}")
 
 # ===== ارسال به بله =====
 async def send_to_bale(chat_id, text, photo_url=None, reply_markup=None, title=""):
@@ -114,7 +122,7 @@ async def send_to_bale(chat_id, text, photo_url=None, reply_markup=None, title="
     if reply_markup:
         data["reply_markup"] = reply_markup
 
-    for attempt in range(4):  # حداکثر ۴ تلاش
+    for attempt in range(4):
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=data, timeout=20) as resp:
@@ -170,13 +178,11 @@ async def send_to_telegram(chat_id, text, photo_url=None, reply_markup=None, tit
 
 # ===== دانلود عکس و ارسال به صورت فایل (multipart) به تلگرام =====
 async def send_photo_to_telegram(chat_id, text, photo_url, title=""):
-    """عکس را دانلود و به صورت فایل به تلگرام می‌فرستد (حل مشکل 400)"""
     if not TELEGRAM_TOKEN or not chat_id:
         return False
 
     base_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
-    # === 1. دانلود عکس ===
     image_bytes = None
     try:
         async with aiohttp.ClientSession() as session:
@@ -189,11 +195,9 @@ async def send_photo_to_telegram(chat_id, text, photo_url, title=""):
     except Exception as e:
         print(f"❌ خطای دانلود عکس {title}: {e}")
 
-    # اگر دانلود نشد → fallback: فقط متن بفرست
     if not image_bytes:
         return await send_to_telegram(chat_id, text, photo_url=None, title=f"{title} (بدون عکس)")
 
-    # === 2. ارسال به صورت multipart ===
     for attempt in range(3):
         form = aiohttp.FormData()
         form.add_field('chat_id', str(chat_id))
@@ -210,7 +214,6 @@ async def send_photo_to_telegram(chat_id, text, photo_url, title=""):
                     err = await resp.text()
                     print(f"❌ تلگرام ({resp.status}) برای {title}: {err[:300]}")
                     if "parse" in err.lower() or "entity" in err.lower():
-                        # تلاش بدون Markdown
                         form2 = aiohttp.FormData()
                         form2.add_field('chat_id', str(chat_id))
                         form2.add_field('caption', text[:1024])
@@ -252,21 +255,20 @@ async def get_gold_price_text():
     return "❌ خطا در دریافت قیمت طلا."
 
 async def send_gold_price():
-    now = datetime.now(pytz.timezone('Asia/Tehran'))
-    if now.hour == 0 and now.minute == 30:
-        print("⏳ [JOB] ساعت ۰۰:۳۰ بامداد است. از ارسال قیمت صرف‌نظر شد.")
+    if _price_job_lock.locked():
+        print("⏭️ [JOB] جاب قیمت هنوز در حال اجراست — این اجرا رد شد.")
         return
+    async with _price_job_lock:
+        text = await get_gold_price_text()
 
-    text = await get_gold_price_text()
+        bale_btns = [[{"text": "🤖 دریافت قیمت لحظه‌ای از ربات", "url": f"https://ble.ir/{BALE_BOT_USERNAME}"}]] if BALE_BOT_USERNAME else None
+        bale_markup = {"inline_keyboard": bale_btns} if bale_btns else None
 
-    bale_btns = [[{"text": "🤖 دریافت قیمت لحظه‌ای از ربات", "url": f"https://ble.ir/{BALE_BOT_USERNAME}"}]] if BALE_BOT_USERNAME else None
-    bale_markup = {"inline_keyboard": bale_btns} if bale_btns else None
+        tg_btns = [[{"text": "🤖 دریافت قیمت لحظه‌ای از ربات", "url": f"https://t.me/{TELEGRAM_BOT_USERNAME}"}]] if TELEGRAM_BOT_USERNAME else None
+        tg_markup = {"inline_keyboard": tg_btns} if tg_btns else None
 
-    tg_btns = [[{"text": "🤖 دریافت قیمت لحظه‌ای از ربات", "url": f"https://t.me/{TELEGRAM_BOT_USERNAME}"}]] if TELEGRAM_BOT_USERNAME else None
-    tg_markup = {"inline_keyboard": tg_btns} if tg_btns else None
-
-    await send_to_bale(BALE_CHANNEL, text, reply_markup=bale_markup, title="قیمت طلا")
-    await send_to_telegram(TELEGRAM_CHAT_ID, text, reply_markup=tg_markup, title="قیمت طلا")
+        await send_to_bale(BALE_CHANNEL, text, reply_markup=bale_markup, title="قیمت طلا")
+        await send_to_telegram(TELEGRAM_CHAT_ID, text, reply_markup=tg_markup, title="قیمت طلا")
 
 # ===== محصولات =====
 async def fetch_products(params):
@@ -277,8 +279,7 @@ async def fetch_products(params):
         async with aiohttp.ClientSession() as session:
             async with session.get(url, params=final_params, headers=HEADERS, timeout=15) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    return data
+                    return await resp.json()
                 else:
                     print(f"⚠️ fetch_products status={resp.status} params={params}")
     except Exception as e:
@@ -329,7 +330,6 @@ async def format_and_send_product(p):
             elif options and attr_name == "وزن":
                 weight_str = f"⚖️ وزن: {options[0]}"
 
-    # ===== استخراج و پاکسازی توضیحات کوتاه =====
     short_desc_raw = p.get("short_description", "")
     short_desc_clean = re.sub('<[^<]+?>', '', short_desc_raw).strip()
 
@@ -368,39 +368,30 @@ async def format_and_send_product(p):
     title = f"محصول {name}"
     print(f"📏 طول متن محصول «{name}»: {len(text)} کاراکتر | عکس: {'دارد' if photo_url else 'ندارد'}")
 
-    # === ارسال به بله ===
     await send_to_bale(BALE_CHANNEL, text, photo_url=photo_url, title=title)
 
-    # === ارسال به تلگرام (دانلود عکس و ارسال فایل) ===
     if photo_url:
         ok = await send_photo_to_telegram(TELEGRAM_CHAT_ID, text, photo_url, title=title)
         if not ok:
-            # fallback نهایی: فقط متن
             await send_to_telegram(TELEGRAM_CHAT_ID, text, photo_url=None, title=f"{title} (متن تنها)")
     else:
         await send_to_telegram(TELEGRAM_CHAT_ID, text, title=title)
 
     return True
 
-async def check_and_send_products():
-    now = datetime.now(pytz.timezone('Asia/Tehran'))
-    if now.hour == 0 and now.minute == 30:
-        print("⏳ [JOB] ساعت ۰۰:۳۰ بامداد است. از ارسال محصولات صرف‌نظر شد.")
-        return
+# ===== انتخاب یک محصول ارسال‌نشده از صف (محصول جدید یا موجود‌شده) =====
+async def find_next_product_to_send(history, out_of_stock):
+    """
+    اول محصولات جدید (publish و instock و در history نیستند) را جستجو می‌کند.
+    اگر محصول جدیدی نبود، محصولات out-of-stock که دوباره موجود شده‌اند را بررسی می‌کند.
+    در هر اجرا فقط یک محصول برمی‌گرداند تا در صف پشت هم ارسال شوند.
+    """
 
-    print("⏳ [JOB] مکث ۳۰ ثانیه‌ای برای جلوگیری از تداخل...")
-    await asyncio.sleep(30)
-
-    history = get_sent_history()
-    out_of_stock = get_out_of_stock()
-
-    # ===== جستجوی صفحه به صفحه برای پیدا کردن محصول ارسال‌نشده =====
-    unsent = None
+    # --- مرحله 1: محصولات جدید ---
     page = 1
     while page <= 50:
         batch = await fetch_products({"per_page": 100, "page": page, "orderby": "id", "order": "desc", "status": "publish"})
         if not batch:
-            print(f"⚠️ صفحه {page} خالی برگشت. توقف جستجو.")
             break
 
         for p in batch:
@@ -412,44 +403,55 @@ async def check_and_send_products():
             if p["id"] in history:
                 continue
 
-            unsent = p
-            break
-
-        if unsent:
-            break
+            return p  # اولین محصول جدید
         page += 1
 
-    save_out_of_stock(out_of_stock)
+    # --- مرحله 2: محصولات out-of-stock که دوباره موجود شده‌اند ---
+    if out_of_stock:
+        # به صورت دسته‌ای (حداکثر 100 تایی) از ووکامرس بخوان
+        ids = list(out_of_stock)
+        for i in range(0, len(ids), 100):
+            chunk = ids[i:i+100]
+            batch = await fetch_products({"include": ",".join(str(x) for x in chunk), "status": "publish"})
+            for p in batch:
+                if p.get("stock_status") != "outofstock" and p["id"] not in history:
+                    return p  # اولین محصول موجود‌شده
 
-    if not unsent:
-        print("ℹ️ [JOB] محصول ارسال‌نشده‌ای پیدا نشد.")
+    return None
+
+async def check_and_send_products():
+    if _product_job_lock.locked():
+        print("⏭️ [JOB] جاب محصولات هنوز در حال اجراست — این اجرا رد شد.")
         return
+    async with _product_job_lock:
+        print("⏳ [JOB] مکث ۳۰ ثانیه‌ای برای جلوگیری از تداخل...")
+        await asyncio.sleep(30)
 
-    print(f"📦 [JOB] محصول انتخاب‌شده: {unsent.get('name')} (ID: {unsent['id']})")
-    success = await format_and_send_product(unsent)
+        history = get_sent_history()
+        out_of_stock = get_out_of_stock()
 
-    if success:
-        history.add(unsent["id"])
-        save_sent_history(history)
-        print(f"✅ [JOB] محصول {unsent['id']} به history اضافه شد.")
+        # پیدا کردن یک محصول از صف (جدید یا موجود‌شده)
+        unsent = await find_next_product_to_send(history, out_of_stock)
 
-async def check_out_of_stock():
-    out_of_stock = get_out_of_stock()
-    history = get_sent_history()
-    if not out_of_stock: return
+        # ذخیره وضعیت out-of-stock (چه محصولی پیدا شد چه نشد)
+        save_out_of_stock(out_of_stock)
 
-    for p_id in list(out_of_stock):
-        p_data = await fetch_products({"include": p_id, "status": "publish"})
-        if not p_data: continue
-        p = p_data[0]
-        if p.get("stock_status") != "outofstock" and p["id"] not in history:
-            success = await format_and_send_product(p)
-            if success:
-                history.add(p["id"])
-                save_sent_history(history)
-                out_of_stock.discard(p["id"])
-                save_out_of_stock(out_of_stock)
-            await asyncio.sleep(1)
+        if not unsent:
+            print("ℹ️ [JOB] محصولی در صف ارسال پیدا نشد.")
+            return
+
+        print(f"📦 [JOB] محصول انتخاب‌شده: {unsent.get('name')} (ID: {unsent['id']})")
+        success = await format_and_send_product(unsent)
+
+        if success:
+            history.add(unsent["id"])
+            out_of_stock.discard(unsent["id"])  # از لیست out-of-stock خارج شد
+            saved = save_sent_history(history)
+            save_out_of_stock(out_of_stock)
+            if saved:
+                print(f"✅ [JOB] محصول {unsent['id']} ثبت شد.")
+            else:
+                print(f"⚠️ [JOB] محصول {unsent['id']} ارسال شد ولی در DB ثبت نشد! ممکن است دوباره ارسال شود.")
 
 # ===== ربات بله (Polling) =====
 async def bale_polling():
@@ -544,9 +546,15 @@ async def main():
     tehran_tz = pytz.timezone('Asia/Tehran')
     scheduler = AsyncIOScheduler(timezone=tehran_tz)
 
-    scheduler.add_job(send_gold_price, 'cron', hour='0,9-23/2', minute='0')
-    scheduler.add_job(check_and_send_products, 'cron', hour='0,9-23/2', minute='0')
-    scheduler.add_job(check_out_of_stock, 'interval', hours=6)  # ← کاهش از 168 به 6
+    # فقط ۹ تا ۲۳ هر ۲ ساعت — بدون نیمه‌شب
+    scheduler.add_job(
+        send_gold_price, 'cron', hour='9-23/2', minute='0',
+        max_instances=1, coalesce=True, misfire_grace_time=60
+    )
+    scheduler.add_job(
+        check_and_send_products, 'cron', hour='9-23/2', minute='0',
+        max_instances=1, coalesce=True, misfire_grace_time=60
+    )
 
     scheduler.start()
 
